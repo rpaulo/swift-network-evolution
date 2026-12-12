@@ -316,217 +316,42 @@ class QUICTestHarness {
 
         // Async onto the context to attach the protocol stack and start the handshake
         context.async {
-            // Setup client parameters
-            var clientParameters = Parameters(context: self.context)
-            clientParameters.isServer = false
-
-            // Build the QUIC connection through storage so its listener/multipath linkages are
-            // storage-backed and can dispatch calls back into the instance.
-            var (clientQUICStreamListener, clientQUICDatagramListener, clientQUICMultipath) =
-                self.storage.createTestQUICInstance()
-            guard let clientInstance = self.storage.quicInstance(for: clientQUICStreamListener.base) else {
-                XCTFail("Failed to create client QUIC instance")
+            guard
+                let client = self.attachEndpoint(
+                    isServer: false,
+                    options: clientOptions,
+                    datagram: datagram,
+                    linkDelay: clientLinkDelay,
+                    drops: clientDrops,
+                    observeFirstByteHandler: clientBridgeObserveFirstByteHandler ?? bridgeObserveFirstByteHandler,
+                    observeFrameHandler: bridgeObserveFrameHandler,
+                    mtu: clientMTU,
+                    interfaceMTU: clientInterfaceMTU
+                ),
+                let server = self.attachEndpoint(
+                    isServer: true,
+                    options: serverOptions,
+                    datagram: datagram,
+                    linkDelay: serverLinkDelay,
+                    drops: serverDrops,
+                    observeFirstByteHandler: bridgeObserveFirstByteHandler,
+                    observeFrameHandler: bridgeObserveFrameHandler,
+                    mtu: serverMTU
+                )
+            else {
                 handshakeFinished = true
                 return
             }
-            let clientInstanceIdentifier = clientQUICStreamListener.identifier
-            self.updateQUICOptions(clientOptions, server: false, datagram: datagram)
-            clientOptions.setLogID(
-                prefix: "C",
-                parent: "1",
-                protocolLogIDNumber: 1
-            )
-            clientOptions.setProtocolInstance(clientInstanceIdentifier)
-            clientParameters.defaultStack.transport = .quic(clientOptions)
-
-            let clientBridge = self.storage.createTestBridgeDatagramInstance()
-            let clientBridgeOptions = BridgeDatagramProtocol.options()
-            clientBridgeOptions.observeFirstByteHandler =
-                clientBridgeObserveFirstByteHandler ?? bridgeObserveFirstByteHandler
-            clientBridgeOptions.observeFrameHandler = bridgeObserveFrameHandler
-            clientBridgeOptions.setProtocolInstance(clientBridge.identifier)
-            clientBridgeOptions.linkDelay = clientLinkDelay
-            clientBridgeOptions.datagramDrops = clientDrops
-            clientParameters.defaultStack.link = .custom(clientBridgeOptions)
-
-            var clientPath = PathProperties(parameters: clientParameters)
-            #if !NETWORK_PRIVATE
-            // Note that this reaches cross module on an internal property.
-            // PathProperties.mtu reports 0 without a direct interface, so always set one.
-            clientPath.directInterface = Interface(
-                index: 1,
-                name: "lo0",
-                type: .loopback,
-                subtype: .other,
-                mtu: clientInterfaceMTU ?? clientMTU
-            )
-            #endif
-            clientPath.effectiveMTU = UInt32(clientMTU)
-
-            // Setup server parameters
-            var serverParameters = Parameters(context: self.context)
-            serverParameters.isServer = true
-
-            var (serverQUICStreamListener, serverQUICDatagramListener, serverQUICMultipath) =
-                self.storage.createTestQUICInstance()
-            guard let serverInstance = self.storage.quicInstance(for: serverQUICStreamListener.base) else {
-                XCTFail("Failed to create server QUIC instance")
-                handshakeFinished = true
-                return
-            }
-            let serverInstanceIdentifier = serverQUICStreamListener.identifier
-            serverOptions.setLogID(
-                prefix: "L",
-                parent: "1",
-                protocolLogIDNumber: 1
-            )
-            self.updateQUICOptions(serverOptions, server: true, datagram: datagram)
-            serverOptions.setProtocolInstance(serverInstanceIdentifier)
-            serverParameters.defaultStack.transport = .quic(serverOptions)
-
-            let serverBridge = self.storage.createTestBridgeDatagramInstance()
-            let serverBridgeOptions = BridgeDatagramProtocol.options()
-            serverBridgeOptions.observeFirstByteHandler = bridgeObserveFirstByteHandler
-            serverBridgeOptions.observeFrameHandler = bridgeObserveFrameHandler
-            serverBridgeOptions.setProtocolInstance(serverBridge.identifier)
-            serverBridgeOptions.linkDelay = serverLinkDelay
-            serverBridgeOptions.datagramDrops = serverDrops
-            serverParameters.defaultStack.link = .custom(serverBridgeOptions)
-
-            var serverPath = PathProperties(parameters: serverParameters)
-            #if !NETWORK_PRIVATE
-            // Note that this reaches cross module on an internal property.
-            // PathProperties.mtu reports 0 without a direct interface, so always set one.
-            serverPath.directInterface = Interface(
-                index: 1,
-                name: "lo0",
-                type: .loopback,
-                subtype: .other,
-                mtu: serverMTU
-            )
-            #endif
-            serverPath.effectiveMTU = UInt32(serverMTU)
-
-            // Attach client
-            let (clientHarness, clientHarnessLinkage) = self.storage.createNewStreamFlowHarness(
-                identifier: "Client",
-                local: self.clientEndpoint,
-                remote: self.serverEndpoint,
-                parameters: clientParameters,
-                path: clientPath,
-                context: self.context
-            )
-
-            do {
-                // Attach from the upper linkage so both directions are bound.
-                try clientHarnessLinkage.invokeAttachLowerProtocol(
-                    clientQUICStreamListener,
-                    remote: self.serverEndpoint,
-                    local: self.clientEndpoint,
-                    parameters: clientParameters,
-                    path: clientPath
-                )
-            } catch {
-                XCTFail("Failed to attach client upper harness to QUIC")
-            }
-
-            do {
-                try clientQUICMultipath.invokeAttachLowerProtocolForNewPath(
-                    clientBridge,
-                    remote: self.serverEndpoint,
-                    local: self.clientEndpoint,
-                    parameters: clientParameters,
-                    path: clientPath
-                )
-            } catch {
-                XCTFail("Failed to attach QUIC client to datagram bridge")
-            }
-
-            // Attach server
-            let (serverHarness, serverHarnessLinkage) = self.storage.createNewStreamFlowHarness(
-                identifier: "Server",
-                local: self.serverEndpoint,
-                remote: self.clientEndpoint,
-                parameters: serverParameters,
-                path: serverPath,
-                context: self.context
-            )
-
-            do {
-                // Attach from the upper linkage so both directions are bound.
-                try serverHarnessLinkage.invokeAttachLowerProtocol(
-                    serverQUICStreamListener,
-                    remote: self.clientEndpoint,
-                    local: self.serverEndpoint,
-                    parameters: serverParameters,
-                    path: serverPath
-                )
-            } catch {
-                XCTFail("Failed to attach server upper harness to QUIC")
-            }
-
-            do {
-                try serverQUICMultipath.invokeAttachLowerProtocolForNewPath(
-                    serverBridge,
-                    remote: self.clientEndpoint,
-                    local: self.serverEndpoint,
-                    parameters: serverParameters,
-                    path: serverPath
-                )
-            } catch {
-                XCTFail("Failed to attach QUIC server to datagram bridge")
-            }
+            let clientHarness = client.flow
+            let serverHarness = server.flow
 
             // Attach datagram harnesses
             let clientDatagramHarness: NewDatagramFlowHarness<TestDatagramLinkageFamily>?
             let serverDatagramHarness: NewDatagramFlowHarness<TestDatagramLinkageFamily>?
 
             if datagram {
-                let (clientDatagramHarnessInstance, clientDatagramHarnessLinkage) =
-                    self.storage.createNewDatagramFlowHarness(
-                        identifier: "Client",
-                        local: self.clientEndpoint,
-                        remote: self.serverEndpoint,
-                        parameters: clientParameters,
-                        path: clientPath,
-                        context: self.context
-                    )
-                clientDatagramHarness = clientDatagramHarnessInstance
-
-                do {
-                    try clientDatagramHarnessLinkage.invokeAttachLowerProtocol(
-                        clientQUICDatagramListener,
-                        remote: self.serverEndpoint,
-                        local: self.clientEndpoint,
-                        parameters: clientParameters,
-                        path: clientPath
-                    )
-                } catch {
-                    XCTFail("Failed to attach client datagram harness to QUIC: \(error)")
-                }
-
-                let (serverDatagramHarnessInstance, serverDatagramHarnessLinkage) =
-                    self.storage.createNewDatagramFlowHarness(
-                        identifier: "Server",
-                        local: self.serverEndpoint,
-                        remote: self.clientEndpoint,
-                        parameters: serverParameters,
-                        path: serverPath,
-                        context: self.context
-                    )
-                serverDatagramHarness = serverDatagramHarnessInstance
-
-                do {
-                    try serverDatagramHarnessLinkage.invokeAttachLowerProtocol(
-                        serverQUICDatagramListener,
-                        remote: self.clientEndpoint,
-                        local: self.serverEndpoint,
-                        parameters: serverParameters,
-                        path: serverPath
-                    )
-                } catch {
-                    XCTFail("Failed to attach server datagram harness to QUIC")
-                }
+                clientDatagramHarness = self.attachDatagramFlowHarness(to: client)
+                serverDatagramHarness = self.attachDatagramFlowHarness(to: server)
             } else {
                 clientDatagramHarness = nil
                 serverDatagramHarness = nil
@@ -537,14 +362,14 @@ class QUICTestHarness {
                 serverHarness: serverHarness,
                 clientDatagramHarness: clientDatagramHarness,
                 serverDatagramHarness: serverDatagramHarness,
-                clientInstanceIdentifier: clientInstanceIdentifier,
-                serverInstanceIdentifier: serverInstanceIdentifier,
-                clientInstance: clientInstance,
-                serverInstance: serverInstance,
-                clientQUICStreamListener: clientQUICStreamListener,
-                serverQUICStreamListener: serverQUICStreamListener,
-                clientQUICDatagramListener: clientQUICDatagramListener,
-                serverQUICDatagramListener: serverQUICDatagramListener
+                clientInstanceIdentifier: client.streamListener.identifier,
+                serverInstanceIdentifier: server.streamListener.identifier,
+                clientInstance: client.instance,
+                serverInstance: server.instance,
+                clientQUICStreamListener: client.streamListener,
+                serverQUICStreamListener: server.streamListener,
+                clientQUICDatagramListener: client.datagramListener,
+                serverQUICDatagramListener: server.datagramListener
             )
 
             clientHarness.waitForError { error in
@@ -610,12 +435,143 @@ class QUICTestHarness {
         }
     }
 
+    /// One endpoint attached to the bridge: a QUIC connection with a stream flow harness above it and a
+    /// bridge datagram instance below it.
+    struct AttachedEndpoint {
+        let flow: NewStreamFlowHarness<TestStreamLinkageFamily>
+        let instance: QUICConnection
+        let streamListener: TestStreamListenerLinkage
+        let datagramListener: TestDatagramListenerLinkage
+        let parameters: Parameters
+        let path: PathProperties
+    }
+
+    /// Builds one endpoint and attaches it to the bridge, as `quicHandshake` does for each side, without
+    /// starting it. Must run on the context. Returns nil, having failed the test, if attaching fails.
+    func attachEndpoint(
+        isServer: Bool,
+        options: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
+        datagram: Bool = false,
+        linkDelay: NetworkDuration = .zero,
+        drops: DatagramDrops? = nil,
+        observeFirstByteHandler: BridgeObserveFirstByteHandler = nil,
+        observeFrameHandler: BridgeObserveFrameHandler = nil,
+        mtu: Int = 1500,
+        interfaceMTU: Int? = nil
+    ) -> AttachedEndpoint? {
+        let (local, remote) = isServer ? (serverEndpoint, clientEndpoint) : (clientEndpoint, serverEndpoint)
+        var parameters = Parameters(context: context)
+        parameters.isServer = isServer
+
+        // Build the QUIC connection through storage so its listener/multipath linkages are
+        // storage-backed and can dispatch calls back into the instance.
+        var (streamListener, datagramListener, multipath) = storage.createTestQUICInstance()
+        guard let instance = storage.quicInstance(for: streamListener.base) else {
+            XCTFail("Failed to create the \(isServer ? "server" : "client") QUIC instance")
+            return nil
+        }
+        updateQUICOptions(options, server: isServer, datagram: datagram)
+        options.setLogID(prefix: isServer ? "L" : "C", parent: "1", protocolLogIDNumber: 1)
+        options.setProtocolInstance(streamListener.identifier)
+        parameters.defaultStack.transport = .quic(options)
+
+        let bridge = storage.createTestBridgeDatagramInstance()
+        let bridgeOptions = BridgeDatagramProtocol.options()
+        bridgeOptions.observeFirstByteHandler = observeFirstByteHandler
+        bridgeOptions.observeFrameHandler = observeFrameHandler
+        bridgeOptions.setProtocolInstance(bridge.identifier)
+        bridgeOptions.linkDelay = linkDelay
+        bridgeOptions.datagramDrops = drops
+        parameters.defaultStack.link = .custom(bridgeOptions)
+
+        var path = PathProperties(parameters: parameters)
+        #if !NETWORK_PRIVATE
+        // Note that this reaches cross module on an internal property.
+        // PathProperties.mtu reports 0 without a direct interface, so always set one.
+        path.directInterface = Interface(
+            index: 1,
+            name: "lo0",
+            type: .loopback,
+            subtype: .other,
+            mtu: interfaceMTU ?? mtu
+        )
+        #endif
+        path.effectiveMTU = UInt32(mtu)
+
+        let (flow, flowLinkage) = storage.createNewStreamFlowHarness(
+            identifier: isServer ? "Server" : "Client",
+            local: local,
+            remote: remote,
+            parameters: parameters,
+            path: path,
+            context: context
+        )
+        do {
+            // Attach from the upper linkage so both directions are bound.
+            try flowLinkage.invokeAttachLowerProtocol(
+                streamListener,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
+            try multipath.invokeAttachLowerProtocolForNewPath(
+                bridge,
+                remote: remote,
+                local: local,
+                parameters: parameters,
+                path: path
+            )
+        } catch {
+            XCTFail("Failed to attach the \(isServer ? "server" : "client"): \(error)")
+            return nil
+        }
+        return AttachedEndpoint(
+            flow: flow,
+            instance: instance,
+            streamListener: streamListener,
+            datagramListener: datagramListener,
+            parameters: parameters,
+            path: path
+        )
+    }
+
+    private func attachDatagramFlowHarness(
+        to endpoint: AttachedEndpoint
+    ) -> NewDatagramFlowHarness<TestDatagramLinkageFamily> {
+        let isServer = endpoint.parameters.isServer
+        let (local, remote) = isServer ? (serverEndpoint, clientEndpoint) : (clientEndpoint, serverEndpoint)
+        let (harness, linkage) = storage.createNewDatagramFlowHarness(
+            identifier: isServer ? "Server" : "Client",
+            local: local,
+            remote: remote,
+            parameters: endpoint.parameters,
+            path: endpoint.path,
+            context: context
+        )
+        do {
+            try linkage.invokeAttachLowerProtocol(
+                endpoint.datagramListener,
+                remote: remote,
+                local: local,
+                parameters: endpoint.parameters,
+                path: endpoint.path
+            )
+        } catch {
+            XCTFail("Failed to attach the \(isServer ? "server" : "client") datagram harness to QUIC: \(error)")
+        }
+        return harness
+    }
+
     /// `beforeOpening` runs on the context in the same turn that opens the stream, before it is
-    /// attached, so nothing the peer sends can arrive between the two.
+    /// attached, so nothing the peer sends can arrive between the two. Without `waitForConnected`,
+    /// returns the stream as soon as it is attached, for a stream that waits for the peer's stream limit
+    /// and so is not connected until MAX_STREAMS arrives.
     func createNewStream(
         identifier: String,
         quicOptions: ProtocolOptions<QUICProtocol> = QUICProtocol.options(),
         serverInitiated: Bool = false,
+        waitForConnected: Bool = true,
         beforeOpening: (() -> Void)? = nil
     ) -> StreamUpperHarness<TestStreamLinkageFamily>? {
         var handlerInstance: QUICConnection?
@@ -685,11 +641,15 @@ class QUICTestHarness {
                 }
             }
         }
-        wait(until: { newStreamFinished }, timeout: 5.0, "new QUIC stream to be ready")
+        wait(
+            until: { newStreamFinished || (!waitForConnected && upperHarness != nil) },
+            timeout: 5.0,
+            "new QUIC stream to be ready"
+        )
 
-        XCTAssertTrue(upperHarnessConnected, "New QUIC stream failed to become ready")
+        XCTAssertTrue(upperHarnessConnected || !waitForConnected, "New QUIC stream failed to become ready")
 
-        guard upperHarnessConnected else {
+        guard upperHarnessConnected || (!waitForConnected && upperHarness != nil) else {
             return nil
         }
 
@@ -803,7 +763,7 @@ class QUICTestHarness {
         wait(until: { idleCompleteFinished }, timeout: 5.0, "marking idle")
     }
 
-    private func stop() {
+    func stop() {
         guard let state else {
             XCTFail("State must be non-nil")
             return
@@ -3515,6 +3475,171 @@ class QUICTestHarness {
         stop()
     }
 
+}
+
+@available(Network 0.1.0, *)
+extension QUICTestHarness {
+    /// Delivers `bytes` to the client's port as a datagram from the server.
+    func injectToClient(_ bytes: [UInt8]) {
+        onContext {
+            BridgeDatagramProtocol.BridgeInstance.injectDatagram(Frame(copyBuffer: bytes), to: self.clientPort)
+        }
+    }
+
+    /// Makes the client's link drop the datagrams the client sends that `drops` selects, or stop
+    /// dropping when it is nil. The count of a new `DatagramDrops` starts at the next datagram. Must run
+    /// on the context, so a caller can set it in the same turn as a write.
+    func setClientDatagramDrops(_ drops: DatagramDrops?, file: StaticString = #filePath, line: UInt = #line) {
+        var found = false
+        storage.bridgeDatagramInstances.forEachElement { bridge in
+            if bridge.localEndpoint?.port == self.clientPort {
+                bridge.datagramDrops = drops
+                found = true
+            }
+        }
+        XCTAssertTrue(found, "The client's bridge is missing", file: file, line: line)
+    }
+
+    /// Opens a client stream once nothing the client sent is waiting for an acknowledgment.
+    func quietClientStream(
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> (QUICConnection, StreamUpperHarness<TestStreamLinkageFamily>)? {
+        guard let client = state?.clientInstance, let stream = createNewStream(identifier: "C2") else {
+            XCTFail("Failed to create a client stream", file: file, line: line)
+            return nil
+        }
+        wait(
+            until: { client.recovery.totalAckElicitingPacketsInFlight == 0 },
+            timeout: 5,
+            "the client to have nothing in flight",
+            file: file,
+            line: line
+        )
+        return (client, stream)
+    }
+}
+
+@available(Network 0.1.0, *)
+extension QUICConnection {
+    /// The number of packets this connection has sent.
+    var txPacketCount: Int { stats.connectionStatistics[.txPackets] ?? 0 }
+    /// The number of packets this connection has received.
+    var rxPacketCount: Int { stats.connectionStatistics[.rxPackets] ?? 0 }
+
+    /// Seals `payload` as a 1-RTT packet from this connection, with its next packet number, so that it
+    /// authenticates at the peer and reaches frame parsing, which nothing the stack sends itself can.
+    /// The packet uses `keyState`, or the connection's current key phase when that is nil. Must run on
+    /// the context.
+    func sealTestOneRTTPacket(payload: [UInt8], keyState: PacketKeyState? = nil) -> Frame? {
+        guard let destinationConnectionID = withCurrentPath({ (path: inout QUICPath) in path.dcid }) ?? nil else {
+            XCTFail("The connection has no DCID")
+            return nil
+        }
+        let keyState = keyState ?? self.keyState
+        let lastAcked = largestAckedPacketNumber(space: .applicationData)
+        let tagLength = protector.getTagSize(for: keyState)
+        var packet = Packet(
+            number: protector.getPacketNumber(for: .applicationData),
+            lastAcked: lastAcked,
+            keyState: keyState,
+            destinationConnectionID: destinationConnectionID
+        )
+        packet.tagLength = tagLength
+
+        // Leading PADDING guarantees the bytes header protection samples, however short `payload` is.
+        let body = [UInt8](repeating: 0x00, count: 4) + payload
+        var frame = Frame(count: body.count + 64)
+        let lengthBeforeHeader = frame.unclaimedLength
+        do throws(QUICError) {
+            var payloadLengthOffset: Int?
+            var truncatedPacketNumberLength = 0
+            try packet.writeHeader(
+                into: &frame,
+                lastAcked: lastAcked,
+                payloadLengthOffset: &payloadLengthOffset,
+                truncatedPacketNumberLength: &truncatedPacketNumberLength
+            )
+            let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
+                try write.buffer(body)
+            }
+            guard case .success = result else {
+                XCTFail("Failed to write the payload")
+                frame.finalize(success: false)
+                return nil
+            }
+            let writtenLength = lengthBeforeHeader - frame.unclaimedLength
+            XCTAssertTrue(frame.unclaim(fromStart: writtenLength))
+            packet.payloadLength = UInt16(writtenLength + Int(tagLength) - Int(packet.headerLength))
+            XCTAssertTrue(frame.claim(fromStart: 0, fromEnd: frame.unclaimedLength - packet.totalLength))
+            try protector.seal(&packet, frame: &frame)
+        } catch {
+            XCTFail("Failed to seal the packet: \(error.info.description)")
+            frame.finalize(success: false)
+            return nil
+        }
+        return frame
+    }
+}
+
+/// Seals an Initial packet carrying `payload`, padded with PADDING frames to fill `datagramSize`, with
+/// the Initial keys both sides derive from `keyDCID`, the client's original DCID.
+@available(Network 0.1.0, *)
+func sealTestInitialPacket(
+    isClient: Bool,
+    keyDCID: QUICConnectionID,
+    destinationConnectionID: QUICConnectionID,
+    sourceConnectionID: QUICConnectionID,
+    packetNumber: Int64 = 0,
+    version: QUICVersion = .v1,
+    payload: [UInt8],
+    datagramSize: Int
+) -> Frame? {
+    var protector = Protector(isClient: isClient, destinationCID: keyDCID, logPrefixer: LogPrefixer("[Test]"))
+    let tagLength = protector.getTagSize(for: .initial)
+    var packet = Packet(
+        number: PacketNumber(packetNumber),
+        lastAcked: .none,
+        keyState: .initial,
+        destinationConnectionID: destinationConnectionID,
+        sourceConnectionID: sourceConnectionID,
+        version: version
+    )
+    packet.tagLength = tagLength
+
+    var frame = Frame(count: datagramSize)
+    do throws(QUICError) {
+        XCTAssertTrue(frame.claim(fromStart: 0, fromEnd: Int(tagLength)))
+        let lengthBeforeHeader = frame.unclaimedLength
+        var payloadLengthOffset: Int?
+        var truncatedPacketNumberLength = 0
+        try packet.writeHeader(
+            into: &frame,
+            lastAcked: .none,
+            token: [],
+            payloadLengthOffset: &payloadLengthOffset,
+            truncatedPacketNumberLength: &truncatedPacketNumberLength
+        )
+        let body = payload + [UInt8](repeating: 0x00, count: frame.unclaimedLength - payload.count)
+        let result = Serializer.serialize(&frame, claim: true) { write throws(SerializationError) in
+            try write.buffer(body)
+        }
+        guard case .success = result, let payloadLengthOffset else {
+            XCTFail("Failed to write the Initial")
+            frame.finalize(success: false)
+            return nil
+        }
+        XCTAssertTrue(frame.unclaim(fromStart: lengthBeforeHeader, fromEnd: Int(tagLength)))
+        packet.payloadLength = UInt16(datagramSize - Int(packet.headerLength))
+        try packet.updateLongHeaderPayloadLength(frame: &frame, payloadLengthOffset: payloadLengthOffset)
+        XCTAssertEqual(packet.totalLength, datagramSize)
+        try protector.seal(&packet, frame: &frame)
+    } catch {
+        XCTFail("Failed to seal the Initial: \(error.info.description)")
+        frame.finalize(success: false)
+        return nil
+    }
+    return frame
 }
 #endif
 #endif

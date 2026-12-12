@@ -30,6 +30,12 @@ import XCTest
 @_spi(TestHarness) @_spi(Essentials) @_spi(ProtocolProvider) import SwiftNetworkTestHarness
 #endif
 
+#if canImport(CryptoKit)
+import CryptoKit
+#elseif canImport(Crypto)
+import Crypto
+#endif
+
 @available(Network 0.1.0, *)
 func setAckFrame(_: PacketNumberSpace, _: consuming QUICFrame, _: Bool) {
 }
@@ -1166,6 +1172,692 @@ final class AckTests: XCTestCase {
         XCTAssertEqual(ack.blocksForPacketNumberSpace(packetNumberSpace: .applicationData), 256)
     }
 
+}
+
+@available(Network 0.1.0, *)
+private let connectedQUICTestClientLogPrefixer = LogPrefixer("[ConnectedQUICTestClient]")
+
+/// An ACK frame the client sent, decoded from the wire.
+@available(Network 0.1.0, *)
+struct TestClientSentAck: Equatable {
+    var largest: Int64
+    var delay: UInt64
+    /// The acknowledged packet numbers, highest block first.
+    var blocks: [ClosedRange<Int64>]
+    /// ECT(0), ECT(1) and CE counts, present when the frame type is ACK_ECN (0x03).
+    var ecn: ECNCounter?
+
+    init(_ frame: borrowing FrameAck) {
+        largest = Int64(frame.largest.value)
+        delay = frame.delay
+        ecn = frame.ecnCounter
+        // RFC 9000 Section 19.3.1: each gap counts the unacknowledged packets below the previous
+        // range, less one, and each range counts the packets in it, less one.
+        var low = largest - Int64(frame.ranges[0].range.value)
+        blocks = [low...largest]
+        for index in 1..<frame.ranges.count {
+            let high = low - Int64(frame.ranges[index].gap.value) - 2
+            low = high - Int64(frame.ranges[index].range.value)
+            blocks.append(low...high)
+        }
+    }
+
+    static func == (lhs: TestClientSentAck, rhs: TestClientSentAck) -> Bool {
+        lhs.largest == rhs.largest && lhs.delay == rhs.delay && lhs.blocks == rhs.blocks
+            && lhs.ecn?.ect0 == rhs.ecn?.ect0 && lhs.ecn?.ect1 == rhs.ecn?.ect1 && lhs.ecn?.ce == rhs.ecn?.ce
+    }
+}
+
+/// A packet the client sent, decoded from the wire.
+@available(Network 0.1.0, *)
+struct TestClientSentPacket {
+    var number: Int64
+    /// The ECN codepoint the client set in the IP header.
+    var ecn: IPProtocol.ECN
+    var isAckEliciting: Bool
+    var acks: [TestClientSentAck]
+}
+
+/// A connected client QUIC connection that a test feeds 1-RTT packets as if they came from the
+/// server, and whose sent packets the test decodes.
+///
+/// The connection is put in the connected state without a handshake. Both ends get 1-RTT keys
+/// derived from fixed secrets: the connection holds one set, and `peerProtector` holds the
+/// matching set, which seals the injected packets and opens the ones the client sends. The
+/// connection switches to its 1-RTT keys when it receives its first 1-RTT packet, so it can only
+/// send after that. Time is a mock clock that moves only when the test calls `advance(by:)`.
+@available(Network 0.1.0, *)
+final class ConnectedQUICTestClient {
+    static let clientCID = QUICConnectionID([0xC0, 0xC1, 0xC2, 0xC3])!
+    static let serverCID = QUICConnectionID([0x5E, 0x5F, 0x60, 0x61])!
+    private static let serverSecret = SymmetricKey(data: [UInt8](repeating: 0x5A, count: 32))
+    private static let clientSecret = SymmetricKey(data: [UInt8](repeating: 0xC5, count: 32))
+    private static let tagLength = 16
+
+    let manual: ManualTimeContext
+    let connection: QUICConnection
+    let storage: TestNetworkProtocolStorage
+    let lower: DatagramLowerHarness<TestDatagramLinkageFamily>
+    let pathID: MultiplexingPathIdentifier
+    private var peerProtector: Protector
+
+    /// `ecnEcho`, `ecnMarking` and `l4s` set up the path's ECN state. A connection set up without
+    /// parameters leaves ECN off, so a test turns on what it needs here.
+    init(ecnEcho: Bool = false, ecnMarking: Bool = false, l4s: Bool = false) {
+        manual = ManualTimeContext("ConnectedQUICTestClient")
+        manual.context.activate()
+        connection = QUICConnection(context: manual.context)
+        storage = TestNetworkProtocolStorage(context: manual.context)
+        peerProtector = Protector(
+            isClient: false,
+            destinationCID: Self.serverCID,
+            logPrefixer: connectedQUICTestClientLogPrefixer
+        )
+        func installKeys(_ protector: inout Protector, write: SymmetricKey, read: SymmetricKey) {
+            protector.keyUpdate(for: .application, cipherSuite: .aesGCM128SHA256, secret: write, isWrite: true)
+            protector.keyUpdate(for: .application, cipherSuite: .aesGCM128SHA256, secret: read, isWrite: false)
+        }
+        installKeys(&peerProtector, write: Self.serverSecret, read: Self.clientSecret)
+
+        let attached = connection.attachTestDatagramPath(
+            storage: storage,
+            dcid: Self.serverCID,
+            scid: Self.clientCID,
+            logPrefixer: connectedQUICTestClientLogPrefixer
+        ) { path in
+            if ecnEcho || ecnMarking {
+                let ecn = ECN(
+                    echoEnabled: ecnEcho,
+                    markingEnabled: ecnMarking,
+                    l4sEnabled: l4s,
+                    logPrefixer: connectedQUICTestClientLogPrefixer
+                )
+                path.ecnState = ECNPathState(ecn: ecn)
+            }
+        }
+        lower = attached.lower
+        pathID = attached.pathID
+        connection.moveToConnectedFromExternalTest()
+        connection.localCIDLength = Self.clientCID.length
+        installKeys(&connection.protector, write: Self.clientSecret, read: Self.serverSecret)
+    }
+
+    func tearDown() {
+        connection.currentPathID = nil
+        connection.destroyFromExternalTest()
+    }
+
+    /// Moves the mock clock forward, firing any timer that falls due, such as the delayed ACK timer.
+    func advance(by duration: NetworkDuration) {
+        manual.scheduler.advanceTime(by: duration)
+        manual.run()
+    }
+
+    // MARK: Packets from the server
+
+    /// A PING frame followed by 10 bytes of PADDING. Ack-eliciting.
+    static let ping: [UInt8] = [0x01] + [UInt8](repeating: 0, count: 10)
+    /// 10 bytes of PADDING and nothing else. Not ack-eliciting.
+    static let padding: [UInt8] = [UInt8](repeating: 0, count: 10)
+
+    /// Delivers a datagram holding a 1-RTT packet with the given number and frames, and the given IP
+    /// ECN codepoint.
+    func receive(_ number: Int64, _ frames: [UInt8] = ping, ecn: IPProtocol.ECN = .nonECT) {
+        var frame = sealedServerPacket(number: number, frames: frames)
+        frame.ecnFlag = ecn
+        var datagrams = FrameArray()
+        datagrams.add(frame: frame)
+        let pathID = self.pathID
+        connection.testPath(pathID) { (path: inout QUICPath) in
+            swap(&path.lowerReceiveQueue, &datagrams)
+        }
+        connection.fromExternal { eventContext in
+            connection.serviceReceivedDatagrams(path: pathID, in: &eventContext)
+        }
+        manual.run()
+    }
+
+    /// A short header packet with a 4-byte packet number, sealed with the server's keys.
+    private func sealedServerPacket(number: Int64, frames: [UInt8]) -> Frame {
+        let packetNumberLength = 4
+        var bytes: [UInt8] = [0x40 | UInt8(packetNumberLength - 1)]
+        bytes += Self.clientCID.connectionIDStorage.span.bytes.withUnsafeBytes {
+            Array($0.prefix(Self.clientCID.length))
+        }
+        for shift in stride(from: (packetNumberLength - 1) * 8, through: 0, by: -8) {
+            bytes.append(UInt8(truncatingIfNeeded: number >> shift))
+        }
+        bytes += frames
+        bytes += [UInt8](repeating: 0, count: Self.tagLength)
+
+        var frame = Frame(copyBuffer: bytes)
+        var packet = Packet(
+            number: PacketNumber(number),
+            lastAcked: .none,
+            keyState: .phase0,
+            destinationConnectionID: Self.clientCID
+        )
+        packet.headerLength = UInt16(1 + Self.clientCID.length)
+        packet.packetNumberLength = UInt8(packetNumberLength)
+        packet.payloadLength = UInt16(packetNumberLength + frames.count + Self.tagLength)
+        packet.tagLength = UInt8(Self.tagLength)
+        do {
+            try peerProtector.seal(&packet, frame: &frame)
+        } catch {
+            XCTFail("Unable to seal the server packet: \(error)")
+        }
+        return frame
+    }
+
+    // MARK: Packets from the client
+
+    /// Queues a PING and sends it, as an application write would make the client send a packet.
+    func sendPing() {
+        connection.withPendingItems(for: .applicationData) { $0.ping = true }
+        connection.fromExternal { eventContext in
+            connection.sendFrames(in: &eventContext)
+        }
+        manual.run()
+    }
+
+    /// Removes the datagrams the client has sent since the last call and returns them decoded,
+    /// in the order they were sent.
+    func takeSentPackets(file: StaticString = #filePath, line: UInt = #line) -> [TestClientSentPacket] {
+        var packets: [TestClientSentPacket] = []
+        while var frame = lower.pendingOutboundPackets.popFirst() {
+            let ecn = frame.ecnFlag
+            let bytes = frame.span?.withUnsafeBufferPointer { Array($0) } ?? []
+            frame.finalize(success: true)
+            guard let (number, payload) = openClientPacket(bytes, file: file, line: line) else { continue }
+            let decoded = Self.decodeFrames(payload)
+            packets.append(
+                TestClientSentPacket(
+                    number: number,
+                    ecn: ecn,
+                    isAckEliciting: decoded.isAckEliciting,
+                    acks: decoded.acks
+                )
+            )
+        }
+        return packets
+    }
+
+    /// Removes the datagrams the client has sent since the last call and returns the ACK frames
+    /// in them, in the order they were sent. A packet with no ACK frame adds nothing.
+    func takeSentAcks(file: StaticString = #filePath, line: UInt = #line) -> [TestClientSentAck] {
+        takeSentPackets(file: file, line: line).flatMap(\.acks)
+    }
+
+    /// Decrypts a datagram the client sent, returning its packet number and its frames.
+    private func openClientPacket(
+        _ bytes: [UInt8],
+        file: StaticString,
+        line: UInt
+    ) -> (number: Int64, payload: [UInt8])? {
+        let headerLength = 1 + Self.serverCID.length
+        var frame = Frame(copyBuffer: bytes)
+        defer { frame.finalize(success: true) }
+        var packet = Packet(number: .none, lastAcked: 0, keyState: .phase0)
+        packet.headerLength = UInt16(headerLength)
+        packet.payloadLength = UInt16(bytes.count - headerLength)
+        packet.tagLength = UInt8(Self.tagLength)
+        packet.packetNumberLength = 4
+        do {
+            try peerProtector.openHeader(&packet, frame: &frame)
+            guard let header = frame.span?.withUnsafeBufferPointer({ Array($0) }) else { return nil }
+            let packetNumberLength = Int(header[0] & 0x03) + 1
+            var number: Int64 = 0
+            for index in 0..<packetNumberLength {
+                number = (number << 8) | Int64(header[headerLength + index])
+            }
+            packet.packetNumberLength = UInt8(packetNumberLength)
+            packet.identifier = PacketIdentifier(space: .applicationData, number: PacketNumber(number))
+            try peerProtector.open(&packet, frame: &frame)
+            guard let plaintext = frame.span?.withUnsafeBufferPointer({ Array($0) }) else { return nil }
+            return (number, Array(plaintext[(headerLength + packetNumberLength)..<(plaintext.count - Self.tagLength)]))
+        } catch {
+            XCTFail("Unable to open a packet the client sent: \(error)", file: file, line: line)
+            return nil
+        }
+    }
+
+    /// Decodes the PADDING, PING and ACK frames in a packet payload. Decoding stops at the first
+    /// other frame, since its length is not known here; that frame makes the packet ack-eliciting.
+    private static func decodeFrames(_ payload: [UInt8]) -> (acks: [TestClientSentAck], isAckEliciting: Bool) {
+        var acks: [TestClientSentAck] = []
+        var isAckEliciting = false
+        var frame = Frame(copyBuffer: payload)
+        defer { frame.finalize(success: true) }
+        while frame.unclaimedLength > 0, let type = frame.span?.withUnsafeBufferPointer({ $0.first }) {
+            switch type {
+            case 0x00, 0x01:
+                isAckEliciting = isAckEliciting || type == 0x01
+                _ = frame.claim(fromStart: 1)
+            case 0x02, 0x03:
+                guard let ack = try? FrameAck(frame: &frame, packetNumberSpace: .applicationData) else {
+                    return (acks, isAckEliciting)
+                }
+                acks.append(TestClientSentAck(ack))
+            default:
+                return (acks, true)
+            }
+        }
+        return (acks, isAckEliciting)
+    }
+}
+
+// MARK: ACKs sent by a connection
+
+// Tests of when a connected client sends ACKs for the 1-RTT packets it receives. The server's
+// application packets start at 0 with a PING, and most tests have the server send a packet
+// every 10 ms.
+@available(Network 0.1.0, *)
+final class ConnectionAckTests: XCTestCase {
+    private var client: ConnectedQUICTestClient!
+
+    /// The ACK Delay field of an ACK sent when the 25 ms delayed ACK timer fires: 25000 µs scaled
+    /// by the default ack_delay_exponent of 3.
+    private static let timerAckDelay = UInt64(25_000 >> 3)
+
+    override func setUp() {
+        super.setUp()
+        client = ConnectedQUICTestClient()
+    }
+
+    override func tearDown() {
+        client.tearDown()
+        client = nil
+        super.tearDown()
+    }
+
+    private func expectNoAck(_ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(
+            client.takeSentAcks(file: file, line: line),
+            [],
+            "No ACK expected \(what)",
+            file: file,
+            line: line
+        )
+    }
+
+    /// Checks that the client has sent exactly one ACK since the last check, acknowledging `blocks`
+    /// (highest first), and returns it.
+    @discardableResult
+    private func expectAck(
+        _ blocks: [ClosedRange<Int64>],
+        _ what: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> TestClientSentAck? {
+        let acks = client.takeSentAcks(file: file, line: line)
+        XCTAssertEqual(acks.count, 1, "Expected one ACK \(what), got \(acks)", file: file, line: line)
+        guard let ack = acks.first else { return nil }
+        XCTAssertEqual(ack.largest, blocks[0].upperBound, "Largest acknowledged \(what)", file: file, line: line)
+        XCTAssertEqual(ack.blocks, blocks, "ACK ranges \(what)", file: file, line: line)
+        return ack
+    }
+
+    /// Receives packet 0, a PING, and checks that the client ACKs it only when the 25 ms delayed
+    /// ACK timer fires.
+    private func receiveFirstPacketAndDelayedAck(file: StaticString = #filePath, line: UInt = #line) {
+        client.receive(0)
+        expectNoAck("before the delayed ACK timer fires", file: file, line: line)
+        client.advance(by: .milliseconds(25))
+        let ack = expectAck([0...0], "for packet 0", file: file, line: line)
+        XCTAssertEqual(ack?.delay, Self.timerAckDelay, file: file, line: line)
+    }
+
+    /// The time before a packet that starts a new ACK decision: the first of a pair, or a packet
+    /// expected to wait for the delayed ACK timer. It is 20 ms rather than the usual 10 ms, so that
+    /// the delayed ACK timer armed by the first packet of the previous pair has fired: sending an
+    /// ACK does not cancel that timer, and it would otherwise ACK this packet early.
+    private static let newDecisionGap: NetworkDuration = .milliseconds(20)
+
+    /// Receives two ack-eliciting packets 10 ms apart and checks that the client ACKs them as soon
+    /// as the second arrives.
+    private func receivePairAndExpectAck(
+        _ first: Int64,
+        _ second: Int64,
+        acking blocks: [ClosedRange<Int64>],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        client.advance(by: Self.newDecisionGap)
+        client.receive(first)
+        expectNoAck("after packet \(first) alone", file: file, line: line)
+        client.advance(by: .milliseconds(10))
+        client.receive(second)
+        let ack = expectAck(blocks, "as soon as packet \(second) arrives", file: file, line: line)
+        XCTAssertEqual(ack?.delay, 0, "The ACK goes out when the largest packet arrives", file: file, line: line)
+    }
+
+    // After packet 0 is ACKed, packet 1 arrives alone. The client ACKs it when the 25 ms delayed
+    // ACK timer fires and not 1 ms before, and the ACK reports the 25 ms in its ACK Delay field.
+    func testSingleAckElicitingPacketIsAckedAfterMaxAckDelay() {
+        XCTAssertEqual(client.connection.ack.maxDelay, .milliseconds(25))
+        receiveFirstPacketAndDelayedAck()
+
+        client.advance(by: .milliseconds(10))
+        client.receive(1)
+        client.advance(by: .milliseconds(24))
+        expectNoAck("1 ms before the delayed ACK timer fires")
+        client.advance(by: .milliseconds(1))
+        let ack = expectAck([0...1], "when the delayed ACK timer fires")
+        XCTAssertEqual(ack?.delay, Self.timerAckDelay)
+    }
+
+    // After the first packet, the client ACKs every second ack-eliciting packet as soon as it
+    // arrives. A PADDING-only packet in between is not ack-eliciting and does not count towards
+    // the two, so the ACK after it waits for two more PING packets.
+    func testAckEverySecondAckElicitingPacket() {
+        receiveFirstPacketAndDelayedAck()
+        receivePairAndExpectAck(1, 2, acking: [0...2])
+        receivePairAndExpectAck(3, 4, acking: [0...4])
+        receivePairAndExpectAck(5, 6, acking: [0...6])
+
+        client.advance(by: .milliseconds(10))
+        client.receive(7, ConnectedQUICTestClient.padding)
+        expectNoAck("for a PADDING-only packet")
+        receivePairAndExpectAck(8, 9, acking: [0...9])
+    }
+
+    // Five PADDING-only packets arrive, two of them out of order (6 before 5). None of them is
+    // ack-eliciting, so none of them makes the client send an ACK, immediately or from the timer.
+    // The next two PING packets are then ACKed together, and the ACK covers all of them.
+    func testNonAckElicitingPacketsAreNotAcked() {
+        receiveFirstPacketAndDelayedAck()
+        receivePairAndExpectAck(1, 2, acking: [0...2])
+
+        for number: Int64 in [3, 4, 6, 5, 7] {
+            client.advance(by: .milliseconds(10))
+            client.receive(number, ConnectedQUICTestClient.padding)
+            expectNoAck("for PADDING-only packet \(number)")
+        }
+        client.advance(by: .milliseconds(25))
+        expectNoAck("from the delayed ACK timer, since only PADDING-only packets are unacknowledged")
+        receivePairAndExpectAck(8, 9, acking: [0...9])
+    }
+
+    // Five PADDING-only packets arrive marked CE, two of them out of order (6 before 5), and do
+    // not make the client send an ACK. The ACK that the next two PING packets bring reports the
+    // five CE marks.
+    //
+    // A CE mark makes the client ACK an ack-eliciting packet at once, but these packets are not
+    // ack-eliciting.
+    func testCEMarkedNonAckElicitingPacketsAreNotAcked() {
+        client.tearDown()
+        client = ConnectedQUICTestClient(ecnEcho: true)
+
+        receiveFirstPacketAndDelayedAck()
+        client.advance(by: .milliseconds(10))
+        client.receive(1)
+        client.advance(by: .milliseconds(10))
+        client.receive(2)
+        let ackBeforeMarks = expectAck([0...2], "for packets 1 and 2")
+        XCTAssertNil(ackBeforeMarks?.ecn, "No packet has arrived with an ECN mark yet, so this is a plain ACK")
+
+        for number: Int64 in [3, 4, 6, 5, 7] {
+            client.advance(by: .milliseconds(10))
+            client.receive(number, ConnectedQUICTestClient.padding, ecn: .ce)
+            expectNoAck("for CE-marked PADDING-only packet \(number)")
+        }
+        client.advance(by: .milliseconds(10))
+        client.receive(8)
+        expectNoAck("after PING packet 8 alone")
+        client.advance(by: .milliseconds(10))
+        client.receive(9)
+        let ack = expectAck([0...9], "as soon as packet 9 arrives")
+        XCTAssertEqual(ack?.ecn?.ect0, 0)
+        XCTAssertEqual(ack?.ecn?.ect1, 0)
+        XCTAssertEqual(ack?.ecn?.ce, 5)
+    }
+
+    // The client only receives. Through a long run of PING packets, with single PADDING-only
+    // packets and an out-of-order PADDING-only packet in between, the client keeps ACKing every
+    // second ack-eliciting packet. A single PING packet (7, and 23 at the end) is never ACKed at
+    // once: the client having nothing of its own to send must not make it ACK immediately.
+    func testReceiveOnlyClientKeepsAckingEverySecondPacket() {
+        receiveFirstPacketAndDelayedAck()
+        receivePairAndExpectAck(1, 2, acking: [0...2])
+        receivePairAndExpectAck(3, 4, acking: [0...4])
+        receivePairAndExpectAck(5, 6, acking: [0...6])
+
+        client.advance(by: Self.newDecisionGap)
+        client.receive(7)
+        expectNoAck("after packet 7 alone")
+        client.advance(by: .milliseconds(25))
+        let timerAck = expectAck([0...7], "when the delayed ACK timer fires")
+        XCTAssertEqual(timerAck?.delay, Self.timerAckDelay)
+
+        for number: Int64 in [8, 9, 11, 10, 12] {
+            client.advance(by: .milliseconds(10))
+            client.receive(number, ConnectedQUICTestClient.padding)
+            expectNoAck("for PADDING-only packet \(number)")
+        }
+        receivePairAndExpectAck(13, 14, acking: [0...14])
+        for (padding, first, second): (Int64, Int64, Int64) in [(15, 16, 17), (18, 19, 20)] {
+            client.advance(by: .milliseconds(10))
+            client.receive(padding, ConnectedQUICTestClient.padding)
+            expectNoAck("for PADDING-only packet \(padding)")
+            receivePairAndExpectAck(first, second, acking: [0...second])
+        }
+        receivePairAndExpectAck(21, 22, acking: [0...22])
+        receivePairAndExpectAck(23, 24, acking: [0...24])
+    }
+
+    // The server numbers all its packets from one counter, so its first 1-RTT packet is number 5.
+    // The client ACKs exactly the packets it received, starting at 5, and otherwise follows its
+    // usual policy: the first packet waits for the delayed ACK timer, then every second
+    // ack-eliciting packet is ACKed at once.
+    //
+    // Swift does not treat packets 0 to 4, which it never received, as a gap: no ack-eliciting
+    // packet below 5 has arrived, and RFC 9000 Section 13.2.1 only asks for an immediate ACK when
+    // a packet is missing between two ack-eliciting packets.
+    func testPeerUsingOnePacketNumberCounterForAllSpaces() {
+        client.receive(5)
+        expectNoAck("before the delayed ACK timer fires")
+        client.advance(by: .milliseconds(25))
+        expectAck([5...5], "for packet 5")
+
+        receivePairAndExpectAck(6, 7, acking: [5...7])
+        receivePairAndExpectAck(8, 9, acking: [5...9])
+        receivePairAndExpectAck(10, 11, acking: [5...11])
+        client.advance(by: Self.newDecisionGap)
+        client.receive(12)
+        client.advance(by: .milliseconds(25))
+        let timerAck = expectAck([5...12], "when the delayed ACK timer fires")
+        XCTAssertEqual(timerAck?.delay, Self.timerAckDelay)
+
+        client.advance(by: .milliseconds(10))
+        client.receive(13, ConnectedQUICTestClient.padding)
+        expectNoAck("for a PADDING-only packet")
+        receivePairAndExpectAck(14, 15, acking: [5...15])
+    }
+
+    /// Receives `numbers` 10 ms apart and checks that each one is ACKed as soon as it arrives.
+    private func receiveEachAndExpectImmediateAck(
+        _ numbers: [Int64],
+        acking blocks: (Int64) -> [ClosedRange<Int64>],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        for number in numbers {
+            client.advance(by: .milliseconds(10))
+            client.receive(number)
+            expectAck(blocks(number), "as soon as packet \(number) arrives", file: file, line: line)
+        }
+    }
+
+    // Packet 8 is missing when packet 9 arrives. A packet that leaves a gap below it is ACKed at
+    // once (RFC 9000 Section 13.2.1), and so are the next 7 ack-eliciting packets (10 to 16); after
+    // that the client is back to ACKing every second packet. When packet 8 then arrives late, it
+    // is below the largest packet received, so it is ACKed at once, as are the next 7 (19 to 25).
+    func testGapMakesClientAckTheNextEightPacketsImmediately() {
+        XCTAssertEqual(Ack.immediateAcks, 8)
+        receiveFirstPacketAndDelayedAck()
+        receivePairAndExpectAck(1, 2, acking: [0...2])
+        receivePairAndExpectAck(3, 4, acking: [0...4])
+        receivePairAndExpectAck(5, 6, acking: [0...6])
+
+        client.advance(by: Self.newDecisionGap)
+        client.receive(7)
+        expectNoAck("after packet 7 alone")
+        client.advance(by: .milliseconds(10))
+        client.receive(9)
+        expectAck([9...9, 0...7], "as soon as packet 9 leaves packet 8 missing")
+        receiveEachAndExpectImmediateAck(Array(10...16)) { [9...$0, 0...7] }
+        receivePairAndExpectAck(17, 18, acking: [9...18, 0...7])
+
+        client.advance(by: .milliseconds(10))
+        client.receive(8)
+        expectAck([0...18], "as soon as packet 8 arrives late")
+        receiveEachAndExpectImmediateAck(Array(19...25)) { [0...$0] }
+        receivePairAndExpectAck(26, 27, acking: [0...27])
+    }
+
+    // Packet 9 is PADDING only and leaves packet 8 missing. It is not ack-eliciting, so it is not
+    // ACKed. Packet 10 is the first ack-eliciting packet above the gap, so it is ACKed at once,
+    // as are the next 7 ack-eliciting packets, which include a duplicate of packet 11. Packet 8
+    // then arrives late and starts another run of 8 immediate ACKs. The server's packets here are
+    // 0.1 ms apart, so the delayed ACK timer never fires.
+    func testNonAckElicitingPacketLeavingGapIsNotAckedImmediately() {
+        receiveFirstPacketAndDelayedAck()
+        for (first, second): (Int64, Int64) in [(1, 2), (3, 4), (5, 6)] {
+            client.advance(by: .microseconds(100))
+            client.receive(first)
+            expectNoAck("after packet \(first) alone")
+            client.advance(by: .microseconds(100))
+            client.receive(second)
+            expectAck([0...second], "as soon as packet \(second) arrives")
+        }
+
+        client.advance(by: .microseconds(100))
+        client.receive(7)
+        expectNoAck("after packet 7 alone")
+        client.advance(by: .microseconds(100))
+        client.receive(9, ConnectedQUICTestClient.padding)
+        expectNoAck("for PADDING-only packet 9, even though it leaves packet 8 missing")
+        client.advance(by: .microseconds(100))
+        client.receive(10)
+        expectAck([9...10, 0...7], "as soon as packet 10 arrives above the gap")
+
+        client.advance(by: .milliseconds(10))
+        client.receive(11)
+        expectAck([9...11, 0...7], "for packet 11, the first of the next 7")
+        client.advance(by: .microseconds(100))
+        client.receive(11)
+        expectAck([9...11, 0...7], "for the duplicate of packet 11")
+        for number: Int64 in 12...16 {
+            client.advance(by: .microseconds(100))
+            client.receive(number)
+            expectAck([9...number, 0...7], "as soon as packet \(number) arrives")
+        }
+        client.advance(by: .microseconds(100))
+        client.receive(17)
+        expectNoAck("after packet 17 alone, once the 8 immediate ACKs are used up")
+        client.advance(by: .microseconds(100))
+        client.receive(18)
+        expectAck([9...18, 0...7], "as soon as packet 18 arrives")
+
+        client.advance(by: .microseconds(100))
+        client.receive(8)
+        expectAck([0...18], "as soon as packet 8 arrives late")
+        client.advance(by: .milliseconds(10))
+        client.receive(19)
+        expectAck([0...19], "as soon as packet 19 arrives")
+        for number: Int64 in 20...25 {
+            client.advance(by: .microseconds(100))
+            client.receive(number)
+            expectAck([0...number], "as soon as packet \(number) arrives")
+        }
+        client.advance(by: .microseconds(100))
+        client.receive(26)
+        expectNoAck("after packet 26 alone")
+        client.advance(by: .microseconds(100))
+        client.receive(27)
+        expectAck([0...27], "as soon as packet 27 arrives")
+    }
+
+    // With a large bandwidth-delay product the client thins its ACKs: once it has ACKed, it holds
+    // further ACKs until half a smoothed RTT (10 ms here) has passed, so the three packets that
+    // arrive 1 ms after an ACK and the one 10 ms after it are ACKed together. After 5 seconds of
+    // silence the bandwidth-delay product measured over the next RTT is small, and the client is
+    // back to ACKing every second packet.
+    //
+    // `Ack.processPending` thins only when the measured bandwidth-delay product is above half the
+    // initial stream receive space (1 MB here), and the connection's receive window has grown above
+    // twice the initial connection receive space (4 MB). The test sets the bandwidth-delay product
+    // to 2 MB and grows the receive window by 4 MB, to 6 MB, directly rather than by sending data.
+    func testLargeBandwidthDelayProductThinsAcks() {
+        let smoothedRTT: NetworkDuration = .milliseconds(20)
+        let largeBDP = 2 * FlowControlGlobals.shared.initialStreamReceiveSpace
+        let initialReceiveWindow = FlowControlGlobals.shared.initialConnectionReceiveSpace
+        client.connection.updateMaximumUnreadInboundBytesAllowed(increment: UInt64(2 * initialReceiveWindow))
+        XCTAssertGreaterThan(
+            Int(client.connection.flowControlState.maximumUnreadInboundBytesAllowed),
+            2 * initialReceiveWindow
+        )
+        client.connection.testPath(client.pathID) { (path: inout QUICPath) in
+            path.rtt.smoothedRTT = smoothedRTT
+            path.bdp.currentBDP = largeBDP
+        }
+
+        client.receive(0)
+        client.receive(1)
+        expectAck([0...1], "for packets 0 and 1, the first ACK, which nothing holds back")
+
+        client.advance(by: .milliseconds(1))
+        for number: Int64 in 2...4 {
+            client.receive(number)
+            expectNoAck("for packet \(number), less than half an RTT after the last ACK")
+        }
+        client.advance(by: .milliseconds(9))
+        client.receive(5)
+        expectAck([0...5], "for packet 5, half an RTT after the last ACK")
+
+        client.advance(by: .seconds(5))
+        client.receive(6)
+        expectNoAck("after packet 6 alone")
+        client.connection.testPath(client.pathID) { (path: inout QUICPath) in
+            XCTAssertLessThan(path.bdp.currentBDP, largeBDP / 2, "The silence should have reset the measurement")
+        }
+        client.advance(by: .milliseconds(1))
+        client.receive(7)
+        expectAck([0...7], "for packet 7, the second packet since the last ACK")
+    }
+
+    // With the same large bandwidth-delay product, but a receive window still at its initial size,
+    // the client does not thin its ACKs, even though the peer's MAX_DATA of 16 MB leaves it a large
+    // send allowance. It ACKs every second packet: packet 3 is ACKed 1 ms after the ACK of packet 1.
+    func testLargeSendAllowanceAloneDoesNotThinAcks() {
+        let largeBDP = 2 * FlowControlGlobals.shared.initialStreamReceiveSpace
+        client.connection.flowControlState.initializeMaxDataValues(
+            remoteMaxData: UInt64(4 * largeBDP),
+            localMaxData: UInt64(4 * largeBDP)
+        )
+        XCTAssertGreaterThan(
+            Int(client.connection.flowControlState.remainingOutboundBytesAllowed),
+            2 * FlowControlGlobals.shared.initialConnectionReceiveSpace
+        )
+        XCTAssertEqual(
+            Int(client.connection.flowControlState.maximumUnreadInboundBytesAllowed),
+            FlowControlGlobals.shared.initialConnectionReceiveSpace
+        )
+        client.connection.testPath(client.pathID) { (path: inout QUICPath) in
+            path.rtt.smoothedRTT = .milliseconds(20)
+            path.bdp.currentBDP = largeBDP
+        }
+
+        client.receive(0)
+        client.receive(1)
+        expectAck([0...1], "for packets 0 and 1")
+
+        client.advance(by: .milliseconds(1))
+        client.receive(2)
+        expectNoAck("after packet 2 alone")
+        client.receive(3)
+        expectAck([0...3], "for packet 3, the second packet since the last ACK")
+    }
 }
 
 #endif
